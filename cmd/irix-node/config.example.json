@@ -8,6 +8,8 @@
   "data": "",
   "_comment_adminIntranetOnly": "adminIntranetOnly: 管理员账户是否只允许从环回/RFC 1918 内网来源登录与访问，默认 true（安全默认）。设为 false 后管理员可从公网登录，仅在确有公网运维需求时关闭，并务必配合强密码、TLS、设备绑定与防火墙。命令行 -admin-intranet-only=false 优先。",
   "adminIntranetOnly": true,
+  "_comment_mode": "mode: 运行模式。daemon（默认）= 节点守护进程，托管实例并提供节点 API；backend = 管理后端，不跑实例，只负责发现/登记/转发一个或多个 Daemon。留空则依次读 {data}/mode.json（首次启动交互选择的结果）与默认值，都没有时若标准输入是终端会询问一次。命令行 -mode 优先。两种模式可以共用同一份配置，但建议分别用不同的数据目录（-data）部署，避免实例配置与后端登记表混在一起。",
+  "mode": "",
   "_comment_instanceLog": "instanceLog: 实例输出日志落盘到 {data}/logs/，默认 true。关闭则仅内存环形缓冲。",
   "instanceLog": true,
   "_comment_instanceLogMax": "instanceLogMax: 实例日志单文件轮转上限（MB），超过后轮转为 .1 保留最近一个，默认 64。",
@@ -140,5 +142,28 @@
       "slaveMode": true,
       "allowPanelIps": []
     }
+  },
+  "_comment_pairing": "pairing: Daemon 侧配对与自动发现（docs/mode-split.md，仅在 mode=daemon 生效）。启用后本节点在启动日志与 POST /api/pair/code 里给出一次性**配对码**（10 位 Crockford Base32，形如 ABC12-DEF34，默认 15 分钟有效、用一次即失效）；管理后端用配对码调用 POST /api/pair/claim 登记自己，之后还必须用**本节点管理员账户**登录（X-Pair-Token + 用户名/密码，双重凭据）。磁盘只保存配对码与配对令牌的 SHA-256 摘要（{data}/pairing.json，0600），明文只在终端/接口出现一次。discovery=true 时监听 UDP 端口应答探测包并每 5 秒广播信标，后端可自动扫描到本节点。requirePairToken=true 时，**非内网来源**的管理员登录必须携带有效配对令牌（内网来源不受影响）——跨网段/公网部署的后端据此工作，同时避免单纯凭密码从公网接管节点。publicAddress 用于反代/NAT 部署：填后端实际可达的地址（如 https://node.example.com:12346）。",
+  "pairing": {
+    "enabled": true,
+    "_comment_discovery": "discovery: 是否监听 UDP 发现端口并广播信标（默认 true）。关闭后后端仍可手填地址 + 配对码连接。",
+    "discovery": true,
+    "_comment_port": "port: 发现服务 UDP 端口，默认 12347；须与后端的 backend.discoveryPort / -backend-discovery-port 一致。",
+    "port": 12347,
+    "_comment_codeTTLMinutes": "codeTTLMinutes: 配对码有效期（分钟，1-1440，默认 15）。",
+    "codeTTLMinutes": 15,
+    "_comment_requirePairToken": "requirePairToken: 非内网来源登录管理员时是否必须携带有效配对令牌（默认 true）。关闭后该来源仅受 adminIntranetOnly 约束。",
+    "requirePairToken": true,
+    "_comment_publicAddress": "publicAddress: 配对时告知后端的本节点地址（含 scheme，可带基路径），留空按 bind/port 自动推导（监听 0.0.0.0 时取本机对外 IP）。反代/NAT 部署请显式指定。",
+    "publicAddress": ""
+  },
+  "_comment_backend": "backend: 管理后端模式（mode=backend 生效）。后端启动后先用管理员账户登录 POST /api/auth/login，然后：GET /api/backend/discover 自动扫描局域网 Daemon；POST /api/backend/daemons {address, pairingCode, adminUsername, adminPassword} 登记；GET /api/backend/daemons 查看在线状态；/api/backend/proxy/{daemonId}/... 把任意请求转发到对应 Daemon。Daemon 凭据（管理员密码、配对令牌）以 AES-256-GCM 加密存于 {data}/backend/daemons.json，主密钥 {data}/backend/backend.key（0600，丢失后需重新配对）。后端自身的管理员账户来自 {data}/accounts.db（首启随机生成并打印一次）。",
+  "backend": {
+    "_comment_discovery": "discovery: 是否允许扫描局域网自动发现 Daemon（默认 true；关闭后只能手填地址登记）。",
+    "discovery": true,
+    "_comment_discoveryPort": "discoveryPort: 发现 UDP 端口，默认 12347；须与 Daemon 的 pairing.port 一致。",
+    "discoveryPort": 12347,
+    "_comment_daemonTimeoutSeconds": "daemonTimeoutSeconds: 单次 Daemon 请求超时（秒，1-300，默认 15）。聚合视图会并行请求多台 Daemon，超时过长会拖慢接口。",
+    "daemonTimeoutSeconds": 15
   }
 }

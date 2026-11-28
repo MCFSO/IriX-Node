@@ -4,11 +4,16 @@
 
 ```bash
 go build -o bin/irix-node ./cmd/irix-node
-./bin/irix-node                  # 默认监听 127.0.0.1:12346，数据目录为当前目录
+./bin/irix-node                  # 首次启动会在终端询问运行模式（daemon / backend）
+./bin/irix-node -mode daemon     # 节点守护进程：托管实例，打印一次性配对码供后端登记
+./bin/irix-node -mode backend    # 管理后端：发现/登记/转发 Daemon（仅管理员可管理）
 ./bin/irix-node -config /etc/irix-node/config.json   # 用配置文件启动（推荐，全部参数可写入）
 ./bin/irix-node -port 23334 -data D:\irix-node-data
 ./bin/irix-node -bind 0.0.0.0 -port 23333   # 监听全部网卡（局域网可访问）
 ```
+
+> 两种模式的完整说明（配对码、UDP 自动发现、后端反代、安全模型）见
+> [两种运行模式](mode-split.md)。
 
 Windows 提供 `amd64` / `arm64` 两个架构的 Release 产物（`irix-node-windows-*.exe`）。
 其他架构可按[多平台部署](platform-deploy.md#其他平台自行编译)中的说明尝试自行编译。
@@ -17,6 +22,7 @@ Windows 提供 `amd64` / `arm64` 两个架构的 Release 产物（`irix-node-win
 
 | 参数 | 说明 | 默认值 |
 | --- | --- | --- |
+| `-mode` | 运行模式：`daemon`（节点守护进程）/ `backend`（管理后端）；留空时依次读配置文件 `mode`、`{data}/mode.json`、终端询问，最后默认 `daemon` | 空 |
 | `-config` | 配置文件路径（JSON，不存在则首次启动自动生成示例配置）；全部启动参数均可写入配置文件，字段见 `cmd/irix-node/config.example.json` | `config.json` |
 | `-bind` | 监听地址（IP 或主机名，如 `127.0.0.1` / `0.0.0.0` / `192.168.1.5` / `::`）；留空时依次读配置文件 `bind`、`IRIX_NODE_BIND_ALL` 环境变量（=1 则 `0.0.0.0`） | `127.0.0.1` |
 | `-port` | HTTP 监听端口（1-65535） | `12346` |
@@ -35,6 +41,15 @@ Windows 提供 `amd64` / `arm64` 两个架构的 Release 产物（`irix-node-win
 | `-time-timeout-ms` | 单台服务器查询超时（毫秒） | `1500` |
 | `-time-boot-wait-ms` | 启动等待首轮同步上限（毫秒，0 = 不等待） | `1500` |
 | `-time-tls-require-trusted` | 时间不可信时拒绝 TLS 握手（默认关闭，避免离线节点把管理入口锁死） | 关闭 |
+| `-pairing` | Daemon 模式：配对总开关，启动时打印一次性配对码（关闭后后端无法登记本节点） | 开启 |
+| `-pairing-discovery` | Daemon 模式：UDP 自动发现（应答探测 + 每 5 秒信标） | 开启 |
+| `-pairing-port` | Daemon 模式：发现 UDP 端口（须与后端 `-backend-discovery-port` 一致） | `12347` |
+| `-pairing-code-ttl` | Daemon 模式：配对码有效期（分钟） | `15` |
+| `-pairing-require-token` | Daemon 模式：非内网来源登录管理员必须携带配对令牌 `X-Pair-Token` | 开启 |
+| `-pairing-public-address` | Daemon 模式：告知后端的节点地址（反代/NAT 部署时显式指定） | 空 |
+| `-backend-discovery` | Backend 模式：允许扫描局域网自动发现 Daemon | 开启 |
+| `-backend-discovery-port` | Backend 模式：发现 UDP 端口（须与 Daemon `-pairing-port` 一致） | `12347` |
+| `-backend-timeout` | Backend 模式：单次 Daemon 请求超时（秒） | `15` |
 
 > 时间系统会用 Roughtime 签名时间校准节点时钟，并让会话过期、封禁、审计、
 > 实例时间戳与 TLS 证书签发/校验全部使用该时间；详见[时间系统](time-system.md)。
@@ -57,8 +72,10 @@ token 有效期 30 天，剩余不足一半时自动滑动续期。管理员可�
 可选 MySQL/PostgreSQL（自带连接池）、Redis 可选缓存会话与权限热数据。
 详见 `docs/accounts-design.md`。
 
-> v1.2.0 起配对码机制与 `-apikey` / `apiKey` 固定密钥已移除，
+> v1.2.0 起 MCSM 客户端认证用的配对码机制与 `-apikey` / `apiKey` 固定密钥已移除，
 > `?apikey=` / `X-Api-Key` 不再被本节点接受（仅 v1.1.0 及更早版本支持）。
+> v1.6.0 起新增的是**管理后端 ↔ Daemon** 的配对码（`/api/pair/*` + `X-Pair-Token`），
+> 与 MCSM 客户端认证无关，见 [两种运行模式](mode-split.md)。
 
 ## 配置文件
 

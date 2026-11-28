@@ -1,6 +1,8 @@
-# IriX Node Daemon
+# IriX Node
 
-IriX 客户端「节点」类型中的本地节点守护进程，使用 Go 语言实现。
+IriX 客户端「节点」类型的本地节点服务，使用 Go 语言实现。同一份二进制支持两种
+运行模式：`daemon`（节点守护进程：托管实例、提供节点 API）与 `backend`（管理后端：
+发现/登记/转发一个或多个 Daemon），见[两种运行模式](docs/mode-split.md)。
 核心仍以标准库为主；账户管理引入少量第三方依赖（SQLite/MySQL/PostgreSQL
 驱动、Redis 客户端与 x/crypto，见 `go.mod` 与 `docs/accounts-design.md`）。
 
@@ -14,6 +16,7 @@ MCSM 节点与本节点。
 | 主题 | 说明 |
 | --- | --- |
 | [构建与运行](docs/getting-started.md) | 编译命令、启动参数表、JSON 配置文件、账户管理概述 |
+| [两种运行模式](docs/mode-split.md) | Daemon / Backend 拆分：配对码登记、UDP 自动发现、后端反代与聚合 |
 | [多平台部署](docs/platform-deploy.md) | Windows、Linux、macOS、FreeBSD、OpenBSD、NetBSD 的预编译产物，自行编译其他平台，以及首次启动的账户引导 |
 | [功能与数据目录](docs/features.md) | 能力概览、`{data}` 目录结构 |
 | [容器环境](docs/container.md) | Docker（Linux）/ Bastille（FreeBSD）支持与 PF 注意事项 |
@@ -27,6 +30,7 @@ MCSM 节点与本节点。
 ### 设计文档（`docs/`）
 
 - `docs/accounts-design.md` — 账户与权限模型（端点级权限开关、连接池、Redis 缓存）
+- `docs/mode-split.md` — Daemon / Backend 两种运行模式（配对码、自动发现、后端反代）
 - `docs/compat-daemon.md` — 第三方 Daemon 协议兼容（MCSManager socket.io / MSLX REST+SignalR，自有实现）
 - `docs/device-binding.md` — 客户端设备绑定协议（挑战登录、逐请求证明、客户端交接）
 - `docs/time-system.md` — 节点时间系统（Roughtime 校验、漂移补偿、slew/step、TLS 证书时间、holdover）
@@ -70,7 +74,37 @@ go build -o bin/irix-node ./cmd/irix-node
 ./bin/irix-node                  # 默认监听 127.0.0.1:12346，数据目录为当前目录
 ./bin/irix-node -config /etc/irix-node/config.json   # 用配置文件启动（推荐，全部参数可写入）
 ./bin/irix-node -bind 0.0.0.0 -port 23333   # 监听全部网卡（局域网可访问）
+./bin/irix-node -mode backend   # 以管理后端身份启动（连接/自动发现 Daemon）
 ```
+
+## 两种运行模式
+
+同一份二进制有两种角色，首次启动若未指定会在终端里让你二选一（非交互环境按
+`daemon` 继续，选择结果记在 `{data}/mode.json`）：
+
+| 模式 | 作用 |
+| --- | --- |
+| `-mode daemon`（默认） | 节点守护进程：托管实例、提供节点 API；可被后端**自动发现**，并用**配对码**登记 |
+| `-mode backend` | 管理后端：不跑实例，只负责发现/登记/转发一个或多个 Daemon；管理通道只允许**管理员账户** |
+
+```bash
+# 节点：启动日志里会打印一次性配对码与节点地址
+./bin/irix-node -mode daemon -bind 0.0.0.0 -port 12346
+
+# 后端：先用自己的管理员账户登录，再登记 Daemon
+TOKEN=$(curl -s -X POST http://127.0.0.1:12346/api/auth/login \
+  -H 'Content-Type: application/json' \
+  -d '{"username":"<后端管理员>","password":"<密码>"}' | jq -r .data.token)
+curl -H "X-Auth-Token: $TOKEN" "http://127.0.0.1:12346/api/backend/discover"
+curl -X POST http://127.0.0.1:12346/api/backend/daemons \
+  -H "X-Auth-Token: $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"address":"192.168.1.9:12346","pairingCode":"ABCDE-FGHJK",
+       "adminUsername":"<节点管理员>","adminPassword":"<节点管理员密码>"}'
+```
+
+配对成功后，前端用后端的 `/api/backend/proxy/{daemonId}/...` 管理任意 Daemon，
+凭据由后端补全（配对令牌 + Daemon 管理员会话），前端不接触 Daemon 密码。
+完整协议、配置项、安全模型与部署示例见[两种运行模式](docs/mode-split.md)。
 
 详细参数与多平台运行说明见上方文档导航。**首次启动**时节点会在启动日志中打印一组
 随机生成的管理员用户名与密码（仅此一次，请立即记录），随后用它登录换取会话 token：

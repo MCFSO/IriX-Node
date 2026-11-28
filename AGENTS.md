@@ -2,7 +2,8 @@
 
 ## 项目概述
 
-IriX 客户端「节点」类型的本地节点守护进程，Go 语言实现。
+IriX Node —— 节点守护进程 / 管理后端双模式服务（Go 语言实现）。
+同一份二进制用 `-mode daemon|backend` 选择角色（docs/mode-split.md）。
 核心以标准库为主；账户管理引入少量经批准的第三方依赖（SQLite/MySQL/PostgreSQL
 驱动、Redis 客户端与 x/crypto，见 `go.mod` 与 `docs/accounts-design.md`）。
 提供与 MCSManager 面板一致风格的 HTTP API，使 IriX 客户端可用同一套代码管理 MCSM 节点与本节点。
@@ -16,6 +17,7 @@ go test ./...                 # 测试（CI 必跑）
 go run ./cmd/irix-node -port 12346 -data <目录>   # 本地运行
 go run ./cmd/irix-node -config config.json  # 用配置文件启动（全部启动参数可写入）
 go run ./cmd/irix-node -bind 0.0.0.0 -port 23333  # 监听全部网卡（局域网访问）
+go run ./cmd/irix-node -mode backend -port 12346   # 以管理后端身份启动（连接/发现 Daemon）
 ```
 
 修改代码后必须通过 `go vet ./...` 与 `go build ./cmd/irix-node`。
@@ -42,8 +44,16 @@ go run ./cmd/irix-node -bind 0.0.0.0 -port 23333  # 监听全部网卡（局域�
 
 | 文件 | 职责 |
 | --- | --- |
-| `main.go` | 入口：flag 解析、配置文件加载与合并、首次启动管理员账户引导、路由注册、`NormalizePath`/`SplitCommand` 等通用工具 |
-| `config.go` | 配置文件（`config.json`）加载：`Config` 结构、`loadConfigFile`、`ensureConfigFile`（首次启动无配置时自动生成示例）、`nodeOptions` 命令行/配置文件合并（优先级：命令行显式参数 > 配置文件 > 默认值） |
+| `main.go` | 入口：flag 解析、配置文件加载与合并、运行模式解析（`resolveMode`）、首次启动管理员账户引导、路由注册、`NormalizePath`/`SplitCommand` 等通用工具 |
+| `config.go` | 配置文件（`config.json`）加载：`Config` 结构（含 `mode`/`pairing`/`backend` 块）、`loadConfigFile`、`ensureConfigFile`（首次启动无配置时自动生成示例）、`nodeOptions` 命令行/配置文件合并（优先级：命令行显式参数 > 配置文件 > 默认值） |
+| `modes.go` | 运行模式：`modeDaemon`/`modeBackend`、解析优先级（flag > 配置 > `{data}/mode.json` > 交互选择 > 默认）、交互菜单与 `isBackendMode` |
+| `pairing.go` | Daemon 侧配对：初始化（配对码 + UDP 发现启动）、`/api/pair/*` 处理器、`X-Pair-Token` 校验、管理员登录门禁 `pairingLoginError` |
+| `pairing_store.go` | 配对状态持久化：配对码生成/规范化/摘要、一次性记账、失败限速、配对令牌签发/校验/撤销（`{data}/pairing.json` 0600） |
+| `discovery.go` | 局域网自动发现：UDP 探测应答 + 周期信标、后端扫描 `scanDaemons`、应答地址按回包来源修正 |
+| `backend.go` | 管理后端：`initBackend`、`RegisterBackendRoutes`、`adminAuth`（管理员专属）、概览/登记/移除/刷新/发现/实例聚合处理器 |
+| `backend_store.go` | 后端数据面：Daemon 登记表 `{data}/backend/daemons.json`、AES-256-GCM 凭据加密与主密钥、按需管理员登录（会话仅内存）、证书指纹固定、反代取会话 |
+| `backend_proxy.go` | `/api/backend/proxy/{daemonId}/{path...}` 反向代理：凭据替换、流式转发、WebSocket 透传、会话失效自动重登 |
+| `atomic_write.go` | 通用原子写（临时文件 + fsync + rename），供模式选择/配对状态/后端登记表使用 |
 | `daemon.go` | 核心模型：`Daemon`/`Instance`/`InstanceConfig`、`instances.json` 持久化、增删改查 |
 | `instance.go` | 实例相关 API 处理器、路由注册表 `RegisterRoutes`、认证包装器 `auth` |
 | `process.go` | 进程管理：启动/停止/重启/强杀、环形日志缓冲 `LogBuffer`、stdin 命令下发 |
@@ -101,10 +111,35 @@ go run ./cmd/irix-node -bind 0.0.0.0 -port 23333  # 监听全部网卡（局域�
 - 认证：先 `POST /api/auth/login` 用账户名+密码换会话 token（30 天有效），
   后续请求携带 `X-Auth-Token` 头 / `Authorization: Bearer` 头 / `?token=` 参数
   （WebSocket 只能走查询参数）。直连票据通道（`/download/`、`/upload/`）免会话认证。
-  不再有 `-apikey` / `apiKey` 配置与配对码机制（v1.1.0 及更早版本才有）。
-- 路由用 Go 1.22+ 方法前缀模式注册（如 `"GET /api/instance"`），全部集中在 `RegisterRoutes`。
+  不存在 `-apikey` / `apiKey` 固定密钥（v1.1.0 及更早版本才有）。
+  配对码**重新存在**，但只用于「管理后端 ↔ Daemon」登记（`/api/pair/*` +
+  `X-Pair-Token`），不参与 MCSM 客户端认证；见 `docs/mode-split.md`。
+- 路由用 Go 1.22+ 方法前缀模式注册（如 `"GET /api/instance"`），全部集中在 `RegisterRoutes`；
+  backend 模式的 `/api/backend/*` 在 `RegisterBackendRoutes`（`backend.go`），两套路由互不注册。
 - 文件路径操作必须经过 `NormalizePath` 防止 `..` 越界。
 - 实例状态常量：`StatusBusy=-1, StatusStopped=0, StatusStopping=1, StatusStarting=2, StatusRunning=3`。
+
+## 两种运行模式（`mode` / `pairing` / `backend` 块）
+
+- **模式解析**：`-mode` > 配置文件 `mode` > `{data}/mode.json`（首启交互选择）>
+  终端询问（20 秒超时按 daemon）> 默认 `daemon`。非法值直接拒绝启动。
+- **daemon**：节点原有能力全保留；额外注册 `GET /api/mode`、`POST /api/mode/switch`、`/api/pair/*`，
+  启动时打印一次性配对码并（默认）监听 UDP 12347 应答发现探测 + 每 5 秒广播信标。
+- **backend**：不加载 `instances.json`、不恢复进程、不启兼容层/保险库；只注册
+  `/api/mode`、账户/设备路由与 `/api/backend/*`（全部 `adminAuth`，仅管理员）。
+  提供发现（`GET /api/backend/discover`）、登记（`POST /api/backend/daemons`）、
+  聚合（`overview`/`daemons`/`instances`）与反代（`/api/backend/proxy/{daemonId}/…`）。
+- **双重凭据**：后端先用 Daemon 一次性配对码 `POST /api/pair/claim` 换 32 字节
+  配对令牌，再用 **Daemon 管理员账户** 登录（`X-Pair-Token` + 用户名/密码）。
+  `pairing.requirePairToken`（默认 true）要求非内网来源的管理员登录必须带令牌；
+  携带有效令牌的请求在 `auth` 中视为已授权管理后端（可跨网段）。内网来源行为不变。
+- **落盘**：`{data}/pairing.json`（配对码/令牌摘要，0600）、
+  `{data}/backend/{backend.json,backend.key,daemons.json}`（后端身份、AES-256-GCM
+  主密钥与加密后的管理员密码/配对令牌，均 0600）。配对令牌与会话 token 不写日志。
+- **代理与凭据隔离**：前端只用后端会话 token；反代补 `X-Auth-Token`+`X-Pair-Token`，
+  不转发 `Authorization`/`X-Forwarded-*`（避免被 Daemon 头部规范校验拒绝）。
+- **测试**：`qa_pairing_test.go`（配对/门禁/发现/模式解析）与
+  `qa_backend_test.go`（登记/加密落盘/反代/路由隔离）；协议与部署见 `docs/mode-split.md`。
 
 ## 第三方 Daemon 兼容（`compat` 块）
 
@@ -139,6 +174,11 @@ go run ./cmd/irix-node -bind 0.0.0.0 -port 23333  # 监听全部网卡（局域�
   定点回写配置文件（即使 `enabled=false` 也生成，保证"配置里总有东西"）。
 - `compat-mslx-ids.json`：MSLX 兼容层实例 uuid ↔ 整数 id 映射（重启后 id 不变）。
 - `auth.hash`：v1.1.0 及更早版本的配对码哈希，已废弃、不再读写。
+- `mode.json`：首启交互选择运行模式的结果（`{mode, chosenAt}`，0600）。
+- `pairing.json`：Daemon 配对状态（当前配对码摘要/有效期/已用次数、已登记后端
+  id/名称/来源 IP 与配对令牌摘要；0600 原子写）。明文配对码/令牌不落盘。
+- `backend/`：仅 backend 模式。`backend.json` 后端身份、`backend.key` 32 字节
+  AES-256-GCM 主密钥（0600）、`daemons.json` 登记表（管理员密码与配对令牌为密文）。
 
 ## 配置文件
 

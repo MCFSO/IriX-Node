@@ -195,10 +195,27 @@ func (d *Daemon) handleAccountLogin(w http.ResponseWriter, r *http.Request) {
 	// 管理员账户默认仅允许从内网来源登录（admin_access.go）：公网来源即使密码正确
 	// 也不签发会话，避免凭据泄露后被公网直接接管节点。可用
 	// -admin-intranet-only=false / 配置 adminIntranetOnly=false 显式关闭。
-	if a.IsAdmin && d.AdminIntranetOnly && !adminIntranetAllowed(ip) {
-		d.auditLogf("安全 | 管理员登录被拒绝：来源 %s 不是内网地址（RFC 1918）", ip)
-		writeError(w, http.StatusForbidden, "管理员账户仅允许从内网地址（RFC 1918）登录")
-		return
+	if a.IsAdmin && !adminIntranetAllowed(ip) {
+		// 非内网来源的管理员登录（admin_access.go + pairing）：
+		//   - 携带**有效配对令牌**的请求视为已授权管理后端，直接放行
+		//     （双重凭据的意义：配对码建立信任，管理员账户提供权限）；
+		//   - 未配对时仍按原规则：adminIntranetOnly 默认开启则拒绝；
+		//     requirePairToken 开启时明确提示先配对；
+		//   - adminIntranetOnly=false 且 requirePairToken=false 时保持历史行为。
+		switch {
+		case d.pairedBackendRequest(r) != nil:
+			d.auditLogf("配对 | 来源 %s 以配对令牌 + 管理员账户登录", ip)
+		default:
+			msg := d.pairingLoginError(r)
+			if msg == "" && d.AdminIntranetOnly {
+				msg = "管理员账户仅允许从内网地址（RFC 1918）登录"
+			}
+			if msg != "" {
+				d.auditLogf("安全 | 管理员登录被拒绝：来源 %s（%s）", ip, msg)
+				writeError(w, http.StatusForbidden, msg)
+				return
+			}
+		}
 	}
 	sess := accountSession{Username: a.Username, IsAdmin: a.IsAdmin, ExpiresAt: timesys.Now().Add(accountSessionTTL).UnixMilli()}
 	// required 的安全前提是 TLS 通道 + 客户端固定指纹；节点 TLS 被关闭后

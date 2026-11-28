@@ -238,6 +238,18 @@ type Daemon struct {
 	Instances []*Instance
 	StartedAt time.Time
 
+	// Mode 运行模式：daemon（默认）或 backend（docs/mode-split.md）。
+	// 零值按 daemon 处理（测试与旧代码路径无需显式赋值）。
+	Mode string
+
+	// pairing Daemon 侧配对与自动发现子系统（pairing.go/pairing_store.go）。
+	// nil = 未初始化（仅 backend 模式或测试构造的 Daemon）。
+	pairing *pairingState
+
+	// backend 管理后端数据面（backend.go/backend_store.go）。
+	// nil = 未初始化（daemon 模式）。
+	backend *backendState
+
 	// AdminIntranetOnly 管理员账户是否只允许环回/RFC1918 来源登录与访问。
 	// 默认 true（安全默认）；可用 -admin-intranet-only=false 或配置文件
 	// adminIntranetOnly=false 关闭，关闭后管理员可从公网登录，需自行评估风险。
@@ -333,6 +345,7 @@ func NewDaemon(dataDir string) *Daemon {
 		DataDir:         dataDir,
 		Port:            12346,
 		UUID:            newUUID(),
+		Mode:            modeDaemon,
 		Instances:       []*Instance{},
 		StartedAt:       timesys.Now(),
 		LogMaxBytes:     64 << 20, // 默认 64MB

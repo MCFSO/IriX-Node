@@ -18,17 +18,23 @@ import (
 )
 
 // routeSourceFiles 参与路由注册的源文件（反向扫描清单）。
+// backend.go 不在清单内：后端管理通道（/api/backend/*）是管理员专属控制面，
+// 不接入节点「逐端点开关」的权限目录，见 backend.go 的 adminAuth 注释。
 var routeSourceFiles = []string{
 	"instance.go", "cluster.go", "container.go", "vault.go", "accounts_handlers.go",
-	"defense_handlers.go", "device_handlers.go", "time_handlers.go",
+	"defense_handlers.go", "device_handlers.go", "time_handlers.go", "pairing.go",
 }
 
-// permExemptRoutes 免权限目录的路由：直连票据通道、公开登录入口与设备挑战。
+// permExemptRoutes 免权限目录的路由：直连票据通道、公开登录入口、设备挑战、
+// 运行模式探测与配对握手（后两者由配对码/公开信息本身承担授权）。
 var permExemptRoutes = map[string]bool{
 	"GET /download/":                  true,
 	"POST /upload/":                   true,
 	"POST /api/auth/login":            true,
 	"POST /api/auth/device/challenge": true,
+	"GET /api/mode":                   true,
+	"GET /api/pair/verify":            true,
+	"POST /api/pair/claim":            true,
 }
 
 // TestPermCatalogMatchesMux 正向校验：目录中每个键都与注册路由模式一致。

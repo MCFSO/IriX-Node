@@ -50,14 +50,16 @@ func (r *nodeRuntime) run(ctx context.Context) error {
 		return r.shutdown(context.Background())
 	}
 	if r.daemon != nil {
-		r.daemon.StartAutoSave()
-		r.daemon.workers.start(r.daemon.tasks.cleanupLoop)
-		r.daemon.workers.start(tickets.cleanupLoop)
-		if r.daemon.vault != nil && r.daemon.vault.enabled {
-			r.daemon.workers.start(r.daemon.vault.janitor)
-			r.daemon.workers.start(r.daemon.vault.store.flushLoop)
+		if !r.daemon.isBackendMode() {
+			r.daemon.StartAutoSave()
+			r.daemon.workers.start(r.daemon.tasks.cleanupLoop)
+			r.daemon.workers.start(tickets.cleanupLoop)
+			if r.daemon.vault != nil && r.daemon.vault.enabled {
+				r.daemon.workers.start(r.daemon.vault.janitor)
+				r.daemon.workers.start(r.daemon.vault.store.flushLoop)
+			}
 		}
-		// TLS 证书按节点时间巡检/续签（tls-mode=off 时为空转）。
+		// TLS 证书按节点时间巡检/续签（tls-mode=off 时为空转）；两种模式都需要。
 		r.daemon.workers.start(r.daemon.tlsJanitor)
 		if r.loadTune {
 			r.daemon.workers.start(tuner.loop)
@@ -65,7 +67,7 @@ func (r *nodeRuntime) run(ctx context.Context) error {
 	}
 	done := make(chan error, 1)
 	go func() { done <- r.server.Serve(r.listener) }()
-	if r.daemon != nil {
+	if r.daemon != nil && !r.daemon.isBackendMode() {
 		r.daemon.autoStartInstances()
 	}
 	var serveErr error
@@ -109,6 +111,12 @@ func (r *nodeRuntime) shutdown(ctx context.Context) error {
 			r.daemon.httpRequests.seal()
 			r.daemon.processStarts.seal()
 			r.daemon.closeConsoles()
+			// 配对发现服务（UDP）与后端连接池先关：它们不依赖 HTTP 排空，
+			// 早停一步就不再产生新的外部交互。
+			r.daemon.stopPairing()
+			if r.daemon.backend != nil {
+				r.daemon.backend.shutDown()
+			}
 			// 兼容层独立端口的在途请求同样计入 httpRequests，
 			// 因此必须先关掉监听，再等待请求排空。
 			if err := r.daemon.stopCompatServers(ctx); err != nil {
@@ -142,7 +150,9 @@ func (r *nodeRuntime) shutdown(ctx context.Context) error {
 		// 请求和已登记启动完成后，才能关闭数据库或执行最后一次写盘。
 		r.daemon.httpRequests.wait()
 		r.daemon.processStarts.wait()
-		r.daemon.StopAutoSave()
+		if !r.daemon.isBackendMode() {
+			r.daemon.StopAutoSave()
+		}
 		r.daemon.workers.stop()
 		// 时间系统最后停止：前面所有清理产生的时间戳仍使用同一时钟。
 		r.daemon.stopTimeSystem()

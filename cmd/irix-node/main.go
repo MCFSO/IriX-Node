@@ -1,5 +1,5 @@
-// IriX Node Daemon
-// IriX 本地节点守护进程（Go 实现）。
+// IriX Node
+// IriX 节点服务（双模式：daemon 节点守护进程 / backend 管理后端；Go 实现）。
 //
 // 提供与 MCSManager 面板一致风格的 HTTP API（见 apis/node_api.md），
 // 使得 IriX 客户端可以用同一套客户端代码同时管理 MCSM 节点与本节点。
@@ -91,9 +91,22 @@ func runNode() error {
 		timeStepMS    = flag.Int("time-step-ms", defaultTimeStepMillis, "误差超过该值时直接步进（毫秒；步进会跳变，仅用于首次锁定或大偏差）")
 		timeBootWait  = flag.Int("time-boot-wait-ms", defaultTimeBootWaitMillis, "启动时等待首轮 Roughtime 同步的上限（毫秒；0 = 不等待，后台继续同步）")
 		timeTLSTrust  = flag.Bool("time-tls-require-trusted", false, "时间不可信时拒绝 TLS 握手（默认 false，避免离线节点把管理入口锁死；高安全部署可开启）")
+		// 运行模式（docs/mode-split.md）：同一份二进制既是节点守护进程，也是管理后端。
+		modeFlag = flag.String("mode", "", "运行模式：daemon（节点守护进程，托管实例）/ backend（管理后端，连接或自动发现 Daemon）。留空则依次读配置文件 mode、{data}/mode.json（首次启动交互选择的结果），都没有时终端里询问（非交互环境默认 daemon）")
+		// Daemon 侧配对与自动发现（-mode daemon 生效）
+		pairingEnabled  = flag.Bool("pairing", true, "启用 Daemon 配对：启动日志给出一次性配对码，管理后端据此登记本节点（关闭后后端无法登记本节点）")
+		pairingDiscover = flag.Bool("pairing-discovery", true, "启用 Daemon 自动发现：UDP 监听探测包并周期性广播信标（后端可自动扫描到本节点）")
+		pairingPort     = flag.Int("pairing-port", defaultDiscoveryPort, "自动发现 UDP 端口（1-65535，默认 12347；须与后端 backend-discovery-port 一致）")
+		pairingCodeTTL  = flag.Int("pairing-code-ttl", 15, "配对码有效期（分钟，1-1440）；过期或使用一次后自动失效")
+		pairingReqToken = flag.Bool("pairing-require-token", true, "非内网来源登录管理员时必须携带有效配对令牌 X-Pair-Token（默认 true；关闭则该来源仅受 admin-intranet-only 约束）")
+		pairingPubAddr  = flag.String("pairing-public-address", "", "配对时告知后端的本节点地址（如 https://node.example.com:12346 或 192.168.1.5:12346）；留空按监听地址推导，反代/NAT 部署请显式指定")
+		// 管理后端（-mode backend 生效）
+		backendDiscover = flag.Bool("backend-discovery", true, "后端模式：允许扫描局域网自动发现 Daemon（关闭后只能手填地址登记）")
+		backendPort     = flag.Int("backend-discovery-port", defaultDiscoveryPort, "后端模式：自动发现 UDP 端口（默认 12347；须与 Daemon 的 pairing-port 一致）")
+		backendTimeout  = flag.Int("backend-timeout", 15, "后端模式：单次 Daemon 请求超时（秒，1-300）")
 	)
 	flag.Usage = func() {
-		fmt.Fprintf(os.Stderr, "IriX Node Daemon - 本地节点服务\n\n")
+		fmt.Fprintf(os.Stderr, "IriX Node - 节点 / 后端双模式服务\n\n")
 		fmt.Fprintf(os.Stderr, "用法: irix-node [选项]\n\n")
 		fmt.Fprintf(os.Stderr, "所有参数均可写入配置文件（默认 ./config.json，可用 -config 指定路径，\n")
 		fmt.Fprintf(os.Stderr, "首次启动无配置文件时自动生成示例配置；字段说明见 cmd/irix-node/config.example.json）。\n")
@@ -110,6 +123,8 @@ func runNode() error {
 		fmt.Fprintf(os.Stderr, "  irix-node -transfer-allow-cidr 192.168.0.0/16  # 集群 LAN 直传放行内网网段\n")
 		fmt.Fprintf(os.Stderr, "  irix-node -tls-mode auto              # 开启 TLS（自签证书，按启动日志指纹校验）\n")
 		fmt.Fprintf(os.Stderr, "  irix-node -tls-mode auto -vault       # 开启 TLS 与加密保险库（TOTP+密码+证书解锁）\n")
+		fmt.Fprintf(os.Stderr, "  irix-node -mode daemon                # 节点守护进程（默认；打印一次性配对码供后端登记）\n")
+		fmt.Fprintf(os.Stderr, "  irix-node -mode backend -port 12346   # 管理后端（发现/登记/转发 Daemon，仅管理员可管理）\n")
 	}
 	flag.Parse()
 
@@ -129,6 +144,7 @@ func runNode() error {
 		return err
 	}
 	opts := &nodeOptions{
+		Mode:                  *modeFlag,
 		Port:                  *port,
 		BindHost:              *bindHost,
 		DataDir:               *dataDir,
@@ -180,6 +196,17 @@ func runNode() error {
 		TimeHoldoverDriftPPM:   defaultTimeDriftPPM,
 		TimeBootWaitMillis:     *timeBootWait,
 		TimeTLSRequireTrusted:  *timeTLSTrust,
+		// Daemon 侧配对与自动发现
+		PairingEnabled:      *pairingEnabled,
+		PairingDiscovery:    *pairingDiscover,
+		PairingPort:         *pairingPort,
+		PairingCodeTTLMin:   *pairingCodeTTL,
+		PairingRequireToken: *pairingReqToken,
+		PairingPublicAddr:   *pairingPubAddr,
+		// 管理后端模式
+		BackendDiscovery:      *backendDiscover,
+		BackendDiscoveryPort:  *backendPort,
+		BackendDaemonTimeoutS: *backendTimeout,
 	}
 	opts.applyConfig(cfg, setFlags)
 
@@ -296,7 +323,40 @@ func runNode() error {
 		return fmt.Errorf("无法创建数据目录 %s: %w", opts.DataDir, err)
 	}
 
+	// 运行模式（docs/mode-split.md）：命令行 > 配置文件 > {data}/mode.json > 交互选择 > daemon。
+	// 必须在数据目录确定之后解析（首启选择结果保存在数据目录里）。
+	mode, modeSource, err := resolveMode(opts.Mode, cfg, opts.DataDir)
+	if err != nil {
+		return err
+	}
+	opts.Mode = mode
+	// 模式相关参数校验：非法值直接拒绝启动，避免「以为切了模式其实没切」。
+	if opts.PairingPort < 1 || opts.PairingPort > 65535 {
+		return fmt.Errorf("pairing-port 无效: %d（须在 1-65535 之间）", opts.PairingPort)
+	}
+	if opts.PairingCodeTTLMin < 1 || opts.PairingCodeTTLMin > 1440 {
+		return fmt.Errorf("pairing-code-ttl 无效: %d（须在 1-1440 分钟之间）", opts.PairingCodeTTLMin)
+	}
+	if opts.BackendDiscoveryPort < 1 || opts.BackendDiscoveryPort > 65535 {
+		return fmt.Errorf("backend-discovery-port 无效: %d（须在 1-65535 之间）", opts.BackendDiscoveryPort)
+	}
+	if opts.BackendDaemonTimeoutS < 1 || opts.BackendDaemonTimeoutS > 300 {
+		return fmt.Errorf("backend-timeout 无效: %d（须在 1-300 秒之间）", opts.BackendDaemonTimeoutS)
+	}
+	alog.Printf("运行模式: %s（来源：%s）", modeLabel(opts.Mode), modeSource)
+	if opts.Mode == modeBackend {
+		if opts.VaultEnabled {
+			alog.Printf("注意: 后端模式不使用加密保险库，已忽略 vault 配置")
+			opts.VaultEnabled = false
+		}
+		if opts.CompatMCSMEnabled || opts.CompatMSLXEnabled {
+			alog.Printf("注意: 后端模式不提供第三方 Daemon 协议兼容层，已忽略 compat 配置")
+			opts.CompatMCSMEnabled, opts.CompatMSLXEnabled = false, false
+		}
+	}
+
 	d := NewDaemon(opts.DataDir)
+	d.Mode = opts.Mode
 	runtimeOwned := false
 	defer func() {
 		if !runtimeOwned {
@@ -328,7 +388,9 @@ func runNode() error {
 	d.setCorsOrigins(opts.CorsOrigins)
 	// 第三方 Daemon 协议兼容层（config.json 的 compat 块）：两个开关可同时开启，
 	// 各自挂在独立子路径下；配置不完整时仅告警并跳过，不影响主功能。
-	d.setupCompat(opts)
+	if opts.Mode == modeDaemon {
+		d.setupCompat(opts)
+	}
 	// DDoS/CC 防御：恒开、无关闭开关，这里只应用阈值调优与配置级静态 UA 封禁。
 	var blockedUAs []string
 	if strings.TrimSpace(opts.DefenseBlockedUAs) != "" {
@@ -431,20 +493,30 @@ func runNode() error {
 	}
 
 	// 先加载保险库迁移标记，再选择明文或加密的实例加载路径。
-	if err := d.Load(); err != nil {
-		return fmt.Errorf("加载实例数据失败: %w", err)
+	// 后端模式不托管任何实例：不加载 instances.json、不恢复孤儿进程、不读 FRP。
+	if opts.Mode == modeDaemon {
+		if err := d.Load(); err != nil {
+			return fmt.Errorf("加载实例数据失败: %w", err)
+		}
+		if err := d.recoverOrphanProcesses(); err != nil {
+			return fmt.Errorf("恢复上次运行的实例进程失败: %w", err)
+		}
+		d.frpLoad()
+	} else if err := d.initBackend(backendRuntimeConfig{
+		Discovery:      opts.BackendDiscovery,
+		DiscoveryPort:  opts.BackendDiscoveryPort,
+		TimeoutSeconds: opts.BackendDaemonTimeoutS,
+	}); err != nil {
+		return fmt.Errorf("后端数据面初始化失败: %w", err)
 	}
-	if err := d.recoverOrphanProcesses(); err != nil {
-		return fmt.Errorf("恢复上次运行的实例进程失败: %w", err)
-	}
-	d.frpLoad()
 	// 首次启动引导：账户库中不存在管理员账户时，随机生成管理员用户名与
 	// 密码（仅此一次显示，请立即记录并登录后修改）。已存在管理员账户则跳过。
+	// 后端模式同样需要管理员账户：后端本身的登录与「连接 Daemon」都用它。
 	if username, password, created, err := d.ensureAdminAccount(); err != nil {
 		return fmt.Errorf("初始化管理员账户失败: %w", err)
 	} else if created {
 		alog.Printf("======================================================")
-		alog.Printf("首次启动：已生成管理员账户（用户名/密码仅此一次显示，请立即记录）")
+		alog.Printf("首次启动：已生成%s管理员账户（用户名/密码仅此一次显示，请立即记录）", modeLabel(opts.Mode))
 		alog.Printf("")
 		alog.Printf("  用户名: %s", username)
 		alog.Printf("  密码  : %s", password)
@@ -481,6 +553,15 @@ func runNode() error {
 	}
 	// 设备绑定挑战会把证书指纹返回给客户端做固定校验；TLS 关闭时为空。
 	d.setTLSFingerprint(tlsFingerprint)
+
+	// Daemon 侧配对与自动发现：必须在监听地址与 TLS 指纹确定之后初始化
+	// （配对响应要告知后端正确的节点地址与证书指纹）。
+	if opts.Mode == modeDaemon {
+		if err := d.initPairing(opts.PairingEnabled, opts.PairingDiscovery, opts.PairingPort,
+			opts.PairingCodeTTLMin, opts.PairingRequireToken, opts.PairingPublicAddr); err != nil {
+			return fmt.Errorf("配对初始化失败: %w", err)
+		}
+	}
 
 	// 平台适配层不反向依赖主包日志器，这里注入异步日志输出（仅 OpenBSD 的
 	// pledge/unveil 自限制会用它输出一行启用日志）。
@@ -522,16 +603,33 @@ func runNode() error {
 
 	srv := d.newHTTPServer(addr)
 	// 第三方 Daemon 协议兼容层：各占独立端口（面板只支持地址+端口输入）。
-	// 端口占用等失败只告警并跳过该层，不影响节点主功能。
-	d.startCompatServers()
+	// 端口占用等失败只告警并跳过该层，不影响节点主功能。后端模式没有这一层。
+	if opts.Mode == modeDaemon {
+		d.startCompatServers()
+	}
 
-	d.auditLogf("IriX Node Daemon 已启动 (version %s, go %s)", Version, runtime.Version())
+	d.auditLogf("IriX Node 已启动（模式 %s, version %s, go %s）", opts.Mode, Version, runtime.Version())
 	if cfgLoaded {
 		d.auditLogf("已加载配置文件: %s", *configPath)
 	}
+	d.auditLogf("运行模式: %s", opts.Mode)
 	d.auditLogf("数据目录: %s", opts.DataDir)
-	d.auditLogf("监听地址: %s://%s/api/overview", scheme, addr)
-	if d.LogDir != "" {
+	if opts.Mode == modeBackend {
+		d.auditLogf("管理通道: %s://%s/api/backend/overview", scheme, addr)
+	} else {
+		d.auditLogf("监听地址: %s://%s/api/overview", scheme, addr)
+	}
+	if opts.Mode == modeBackend {
+		discNote := "已关闭"
+		if opts.BackendDiscovery {
+			discNote = strconv.Itoa(opts.BackendDiscoveryPort) + "（UDP）"
+		}
+		alog.Printf("管理后端就绪：用管理员账户登录 POST /api/auth/login 后可调用 /api/backend/*")
+		alog.Printf("Daemon 发现: %s；登记：POST /api/backend/daemons（address + pairingCode + adminUsername + adminPassword）", discNote)
+	} else if opts.PairingEnabled {
+		alog.Printf("配对已启用：后端可用配对码登记本节点，随后用本节点管理员账户登录（双重凭据）")
+	}
+	if d.LogDir != "" && opts.Mode == modeDaemon {
 		alog.Printf("实例日志落盘: %s（单文件上限 %dMB，轮转保留 .1）", d.LogDir, opts.InstanceLogMax)
 	}
 	if d.AuditLog != nil {
@@ -606,7 +704,12 @@ func limitAPIBody(next http.Handler) http.Handler {
 	})
 }
 
-// Version 守护进程版本号。
+// Version 服务版本号。
+// 1.6.0：拆分运行模式（docs/mode-split.md）——同一份二进制可用 -mode 选择
+// daemon（节点守护进程）或 backend（管理后端）；Daemon 侧新增一次性配对码
+// （`/api/pair/*`）、UDP 自动发现（探测应答 + 信标）与配对令牌门禁；后端侧
+// 新增 Daemon 发现/登记/聚合/流式反代（`/api/backend/*`，仅管理员），凭据
+// AES-256-GCM 加密落盘、会话仅内存。
 // 1.5.0：新增节点自有时间系统（docs/time-system.md）——Roughtime（RFC 10049 +
 // 部署版格式）多源校验、漂移补偿（ppm）、slew/step 时钟纪律、holdover 与状态
 // 落盘；会话/封禁/审计/实例时间戳、HTTP Date 与 TLS 证书签发/链校验/续签全部
@@ -620,7 +723,7 @@ func limitAPIBody(next http.Handler) http.Handler {
 // 管理员用户名与密码（仅显示一次），全部 API 请求走账户会话 token。
 // 1.1.0：新增实时控制台 WebSocket、实例日志持久化查询、Java 检测/安装、
 // 核心下载、导入目录（docs/irix-node-local-parity.md M1）。
-const Version = "1.5.0"
+const Version = "1.6.0"
 
 // resolveBind 解析监听地址：显式 bind（-bind 参数或配置文件 bind 字段，
 // 已合并进 flagValue）优先；留空时读 IRIX_NODE_BIND_ALL 环境变量

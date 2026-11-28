@@ -6,9 +6,17 @@ import (
 )
 
 // newHTTPServer 集中组装路由、中间件和传输限制，供入口与集成测试共用。
+//
+// 路由表按运行模式二选一：daemon 模式暴露节点/实例/文件/容器/保险库等全部
+// 能力，backend 模式只暴露后端管理通道（/api/backend/*）与账户登录
+// （docs/mode-split.md）。中间件链两种模式共用。
 func (d *Daemon) newHTTPServer(addr string) *http.Server {
 	mux := http.NewServeMux()
-	d.RegisterRoutes(mux)
+	if d.isBackendMode() {
+		d.RegisterBackendRoutes(mux)
+	} else {
+		d.RegisterRoutes(mux)
+	}
 	return &http.Server{
 		Addr: addr,
 		// 中间件链顺序：时间系统 Date 头（最外层，被拒绝的请求也带节点时间）

@@ -4,7 +4,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 项目概述
 
-IriX 客户端「节点」类型的本地节点守护进程，Go 语言实现。
+IriX Node —— 节点守护进程 / 管理后端双模式服务（Go 语言实现）。
+同一份二进制用 `-mode daemon|backend` 选择角色（docs/mode-split.md）。
 核心以标准库为主；账户管理引入少量经批准的第三方依赖（SQLite/MySQL/PostgreSQL
 驱动、Redis 客户端与 x/crypto，见 `go.mod` 与 `docs/accounts-design.md`）。
 提供与 MCSManager 面板一致风格的 HTTP API。
@@ -44,7 +45,12 @@ go run ./cmd/irix-node -port 12346 -data <目录> -audit-log=false  # 关闭审�
 
 | 文件 | 职责 |
 | --- | --- |
-| `main.go` | 入口：flag 解析、首次启动管理员账户引导（`ensureAdminAccount`）、路由注册、`NormalizePath`/`SplitCommand`/`FormatSize` 通用工具、HTTP 中间件（body 限额、请求日志）、优雅关停 |
+| `main.go` | 入口：flag 解析、运行模式解析（`resolveMode`）、首次启动管理员账户引导（`ensureAdminAccount`）、路由注册、`NormalizePath`/`SplitCommand`/`FormatSize` 通用工具、HTTP 中间件（body 限额、请求日志）、优雅关停 |
+| `modes.go` | 运行模式：`daemon`/`backend` 常量、解析优先级（`-mode` > 配置 `mode` > `{data}/mode.json` > 交互选择 > 默认）、终端菜单、`isBackendMode` |
+| `pairing.go` / `pairing_store.go` | Daemon 配对：一次性配对码（Crockford Base32，摘要落盘）、`/api/pair/*`、配对令牌校验/撤销、失败限速、管理员登录门禁 |
+| `discovery.go` | UDP 自动发现：探测应答 + 周期信标、后端扫描、应答地址按回包来源修正 |
+| `backend.go` / `backend_store.go` / `backend_proxy.go` | 管理后端：登记表与 AES-256-GCM 凭据加密、`/api/backend/*`（仅管理员）、聚合视图与流式反代（含 WebSocket） |
+| `atomic_write.go` | 通用原子写（临时文件 + fsync + rename） |
 | `daemon.go` | 核心模型：`Daemon`/`Instance`/`InstanceConfig`/`PersistedInstance`、`instances.json` 持久化（原子写）、增删改查、`newUUID` |
 | `instance.go` | 实例 API 处理器（CRUD + 启动/停止/重启/强杀/命令/日志）、路由注册表 `RegisterRoutes`、`auth` 认证包装器、`StopAll` 优雅关停、`autoRestart` 防抖 |
 | `process.go` | 进程管理：`startProcess`、`Process` 结构、`LogBuffer` 环形日志缓冲、`stdinPipe`、`Stop`/`Kill`、`IsRunning`（通过 done channel 而非 Signal） |
@@ -129,8 +135,12 @@ go run ./cmd/irix-node -port 12346 -data <目录> -audit-log=false  # 关闭审�
   设备绑定会话（`deviceBound=true`）的每个请求还必须携带 `X-Device-Id` /
   `X-Session-Timestamp` / `X-Session-Seq` / `X-Session-Proof`（`docs/device-binding.md`）。
   另有直连票据通道（/download/ /upload/）免会话认证。见 `docs/accounts-design.md`。
-- 已移除的旧机制：`-apikey` / `apiKey` 固定密钥与配对码（`auth.hash`）自 v1.2.0 起不再存在，
+- 已移除的旧机制：`-apikey` / `apiKey` 固定密钥与 MCSM 客户端的配对码（`auth.hash`）自 v1.2.0 起不再存在，
   `?apikey=` / `X-Api-Key` 已不再被接受。
+- 配对码仅用于「管理后端 ↔ Daemon」：`POST /api/pair/claim` 用一次性配对码换配对令牌，
+  之后管理员登录与请求携带 `X-Pair-Token`（双重凭据），见 `docs/mode-split.md`。
+- 运行模式：daemon 模式路由集中在 `RegisterRoutes`；backend 模式的 `/api/backend/*`
+  在 `RegisterBackendRoutes`（`backend.go`，仅管理员），两套路由互不注册。
 - 文件路径必须经过 `NormalizePath` 防止 `..` 越界。`/` 前缀的路径代表实例 cwd 根（跨平台一致）。
 - 实例状态常量：`StatusBusy=-1, StatusStopped=0, StatusStopping=1, StatusStarting=2, StatusRunning=3`。
 - API 请求体上限 16 MiB（`/upload/` 直连通道除外）。
@@ -147,6 +157,10 @@ go run ./cmd/irix-node -port 12346 -data <目录> -audit-log=false  # 关闭审�
   compat-secrets.json   # 兼容层自动生成的凭据（mcsmKey/mslxPassword/mslxJwtSecret，0600）
                         # 配置字段留空时以此为准，并会定点回写配置文件（enabled=false 也生成）
   compat-mslx-ids.json  # MSLX 兼容层实例 uuid ↔ 整数 id 映射
+  mode.json        # 首启交互选择的运行模式（daemon/backend，0600）
+  pairing.json     # Daemon 配对状态：配对码摘要/有效期、已登记后端与令牌摘要（0600）
+  backend/         # 仅 backend 模式：backend.json 身份、backend.key 主密钥（0600）、
+                   # daemons.json 登记表（管理员密码与配对令牌为 AES-256-GCM 密文）
   logs/            # 实例日志落盘（-instance-log 开启时）：{uuid}.log + 轮转 {uuid}.log.1
                    # 审计日志（-audit-log 开启时）：audit.log + 轮转 audit.log.1
 ```
@@ -156,6 +170,7 @@ go run ./cmd/irix-node -port 12346 -data <目录> -audit-log=false  # 关闭审�
 ## 关键设计细节
 
 - **优雅关停**：收到 SIGINT/SIGTERM → `srv.Shutdown(15s)` 停止接受新请求 → `StopAll(30s)` 并行停止所有子进程（先发 stop 命令，超时后 Kill）→ 退出。`StopAll` 中先将 `inst.Proc = nil` 防止误触发 AutoRestart。
+- **两种运行模式（v1.6.0+）**：`-mode daemon|backend`（优先级：命令行 > 配置 `mode` > `{data}/mode.json` > 交互选择 > 默认 daemon）。daemon 模式保留全部节点能力，并按 `pairing` 块打印一次性配对码、监听 UDP 12347（探测应答 + 5 秒信标）；backend 模式不加载实例/进程/兼容层/保险库，只注册 `/api/mode`、账户/设备路由与 `/api/backend/*`（`adminAuth`，仅管理员）。配对采用**双重凭据**：`POST /api/pair/claim` 用一次性配对码换 32 字节配对令牌（磁盘只存摘要），再用 Daemon 管理员账户登录（`X-Pair-Token` + 密码）；携带有效配对令牌的请求可跨网段使用管理员会话，内网来源行为不变。后端凭据以 AES-256-GCM 加密存于 `{data}/backend/daemons.json`（主密钥 `backend.key` 0600），会话 token 仅内存；`/api/backend/proxy/{daemonId}/…` 流式反代并替换凭据（含 WebSocket）。细节见 `docs/mode-split.md`。
 - **自动重启防抖**：10 秒窗口内最多 3 次，防止崩溃循环。
 - **进程存活检测**：通过 `done` channel（`cmd.Wait()` 返回时关闭），不能用 `Signal(0)`（Windows 不支持）。
 - **异步日志**：所有 `log.Printf` 一律走全局 `alog`（有界缓冲，满则丢弃计数，`main` 退出前 `alog.Close()` 排空）。实例 stdout/stderr 在写内存环形缓冲的同时镜像异步落盘（`fileLogger`：非阻塞 `Write`、`bufio` + 大小轮转、磁盘追不上丢弃——磁盘慢绝不能阻塞游戏进程的 stdout 管道）。`done` 在输出复制结束（3s 超时兜底）且日志 flush 后才关闭，保证退出即完整落盘。
@@ -184,6 +199,8 @@ go run ./cmd/irix-node -port 12346 -data <目录> -audit-log=false  # 关闭审�
 | `qa_compat_mslx_ws_test.go` | MSLX SignalR WebSocket 端到端：握手、JoinGroup、ReceiveLog 推送、SendCommand 应答、系统监视 |
 | `qa_perf_test.go` | 性能测试：万实例加载、大目录列表、大日志截取 |
 | `qa_scale_test.go` | 规模测试：十万实例、日志缓冲内存占用、Tail 开销 |
+| `qa_pairing_test.go` | 配对与发现：配对码格式/一次性/过期/失败限速、令牌校验与撤销、`/api/pair/*`、登录门禁矩阵、`auth` 放行配对令牌、UDP 探测/扫描与地址修正、模式解析与交互选择 |
+| `qa_backend_test.go` | 管理后端：探测→配对→管理员登录→加密落盘、非管理员拒绝、错误配对码不落盘、重复登记、聚合视图、反代、移除时撤销配对、两模式路由隔离 |
 
 测试辅助函数（在 `qa_test.go` 中定义，所有测试文件共享）：
 - `newTestDaemon(t)` — 创建临时数据目录的守护进程，并初始化账户系统、注入固定测试管理员会话（`qaTestToken()`，可用环境变量 `IRIX_QA_TOKEN` 覆盖）

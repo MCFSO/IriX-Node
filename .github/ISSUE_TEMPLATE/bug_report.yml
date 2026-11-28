@@ -1,5 +1,5 @@
-name: Bug 反馈（Bug Report）
-description: 报告 IriX Node 守护进程的缺陷或异常行为
+﻿name: Bug 反馈（Bug Report）
+description: 报告 IriX Node（节点守护进程 / 管理后端）的缺陷或异常行为
 title: "[Bug] "
 labels: ["bug"]
 body:

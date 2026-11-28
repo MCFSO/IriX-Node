@@ -129,6 +129,40 @@ type CompatConfig struct {
 	MSLX *MSLXCompatConfig `json:"mslx"` // MSLX Daemon 兼容（nil = 未配置）
 }
 
+// PairingConfig 配置文件 pairing 块：Daemon 侧配对与自动发现（docs/mode-split.md）。
+//
+// 开启后本节点在启动日志与 POST /api/pair/code 里给出**配对码**（10 位 Crockford
+// Base32，一次性，默认 15 分钟有效）；管理后端用配对码登记本节点后，还必须用
+// 本节点的**管理员账户**登录才能管理（双重凭据）。
+//
+// 字段说明：
+//   - enabled：配对总开关（默认 true；关闭后后端无法登记本节点）；
+//   - discovery：是否监听 UDP 发现端口并广播信标（默认 true）；
+//   - port：发现服务 UDP 端口（默认 12347，需与后端 backend.discoveryPort 一致）；
+//   - codeTTLMinutes：配对码有效期（分钟，默认 15）；
+//   - requirePairToken：非内网来源登录管理员时必须携带有效配对令牌（默认 true）；
+//   - publicAddress：后端应使用的节点地址（反代/NAT 部署时显式指定，空 = 自动推导）。
+type PairingConfig struct {
+	Enabled          *bool  `json:"enabled"`          // 配对总开关
+	Discovery        *bool  `json:"discovery"`        // 自动发现（UDP 信标 + 探测应答）
+	Port             *int   `json:"port"`             // 发现服务 UDP 端口
+	CodeTTLMinutes   *int   `json:"codeTTLMinutes"`   // 配对码有效期（分钟）
+	RequirePairToken *bool  `json:"requirePairToken"` // 非内网管理员登录必须携带配对令牌
+	PublicAddress    string `json:"publicAddress"`    // 供后端连接的地址（空 = 自动推导）
+}
+
+// BackendConfig 配置文件 backend 块：管理后端模式（-mode backend）。
+//
+// 后端不运行实例，只负责发现/登记/转发 Daemon：
+//   - discovery：是否允许扫描局域网 Daemon（默认 true；关闭后只能手填地址）；
+//   - discoveryPort：发现 UDP 端口（默认 12347，需与 Daemon 的 pairing.port 一致）；
+//   - daemonTimeoutSeconds：单次 Daemon 请求超时（秒，默认 15）。
+type BackendConfig struct {
+	Discovery            *bool `json:"discovery"`            // 允许自动发现
+	DiscoveryPort        *int  `json:"discoveryPort"`        // 发现 UDP 端口
+	DaemonTimeoutSeconds *int  `json:"daemonTimeoutSeconds"` // 单次 Daemon 请求超时（秒）
+}
+
 // TimeServerConfig 配置文件 time.servers 条目：一台 Roughtime 服务器。
 type TimeServerConfig struct {
 	Name      string `json:"name"`      // 展示名（空 = 地址）
@@ -166,6 +200,7 @@ type TimeConfig struct {
 // 字符串字段零值（""）与「未设置」语义天然一致（bind 回退环境变量/默认值、
 // data 空 = 当前目录），无需指针。
 type Config struct {
+	Mode              string          `json:"mode"`              // 运行模式：daemon（默认）| backend
 	Bind              string          `json:"bind"`              // 监听地址（IP 或主机名，如 127.0.0.1 / 0.0.0.0 / 192.168.1.5 / ::）
 	Port              int             `json:"port"`              // 监听端口（1-65535；0 = 未设置）
 	Data              string          `json:"data"`              // 数据目录（空 = 当前目录）
@@ -186,6 +221,8 @@ type Config struct {
 	Defense           *DefenseConfig  `json:"defense"`           // DDoS/CC 防御调优（nil = 全部默认值）
 	Time              *TimeConfig     `json:"time"`              // 节点自有时间系统（nil = 默认启用 + 内置服务器）
 	Compat            *CompatConfig   `json:"compat"`            // 第三方 Daemon 协议兼容（nil = 两层均关闭）
+	Pairing           *PairingConfig  `json:"pairing"`           // Daemon 侧配对与自动发现（nil = 默认启用）
+	Backend           *BackendConfig  `json:"backend"`           // 管理后端模式（nil = 默认值）
 }
 
 //go:embed config.example.json
@@ -305,6 +342,7 @@ func loadConfigFile(path string) (cfg *Config, loaded bool, err error) {
 
 // nodeOptions 启动选项最终值（flag 默认值经配置文件与命令行显式参数合并后的结果）。
 type nodeOptions struct {
+	Mode              string // 运行模式：daemon | backend（空 = 由 resolveMode 决定）
 	Port              int
 	BindHost          string
 	DataDir           string
@@ -393,6 +431,19 @@ type nodeOptions struct {
 	// 以下两项仅为「已废弃配置」的启动提示（兼容层已改为独立端口，不再用前缀）
 	CompatMCSMPrefix string
 	CompatMSLXPrefix string
+
+	// Daemon 侧配对与自动发现（config.json 的 pairing 块，docs/mode-split.md）
+	PairingEnabled      bool   // 配对总开关（默认 true）
+	PairingDiscovery    bool   // UDP 自动发现（默认 true）
+	PairingPort         int    // 发现服务 UDP 端口（默认 12347）
+	PairingCodeTTLMin   int    // 配对码有效期（分钟，默认 15）
+	PairingRequireToken bool   // 非内网管理员登录必须携带配对令牌（默认 true）
+	PairingPublicAddr   string // 后端应使用的节点地址（空 = 自动推导）
+
+	// 管理后端模式（config.json 的 backend 块）
+	BackendDiscovery      bool // 允许扫描局域网 Daemon（默认 true）
+	BackendDiscoveryPort  int  // 发现 UDP 端口（默认 12347）
+	BackendDaemonTimeoutS int  // 单次 Daemon 请求超时（秒，默认 15）
 }
 
 // applyConfig 应用配置文件：仅覆盖未被命令行显式设置的项。
@@ -401,6 +452,9 @@ type nodeOptions struct {
 func (o *nodeOptions) applyConfig(cfg *Config, setFlags map[string]bool) {
 	if cfg == nil {
 		return
+	}
+	if !setFlags["mode"] && strings.TrimSpace(cfg.Mode) != "" {
+		o.Mode = cfg.Mode
 	}
 	if !setFlags["port"] && cfg.Port != 0 {
 		o.Port = cfg.Port
@@ -662,6 +716,42 @@ func (o *nodeOptions) applyConfig(cfg *Config, setFlags map[string]bool) {
 				o.CompatMSLXIPs = strings.Join(mx.AllowPanelIPs, "\n")
 			}
 			o.CompatMSLXPrefix = mx.Prefix // 仅用于弃用提示
+		}
+	}
+	// Daemon 侧配对与自动发现（pairing 块）：布尔项只在命令行没显式设置时生效，
+	// 这样 `-pairing=false` 能压过配置文件里的 true。
+	if cfg.Pairing != nil {
+		pc := cfg.Pairing
+		if !setFlags["pairing"] && pc.Enabled != nil {
+			o.PairingEnabled = *pc.Enabled
+		}
+		if !setFlags["pairing-discovery"] && pc.Discovery != nil {
+			o.PairingDiscovery = *pc.Discovery
+		}
+		if !setFlags["pairing-port"] && pc.Port != nil {
+			o.PairingPort = *pc.Port
+		}
+		if !setFlags["pairing-code-ttl"] && pc.CodeTTLMinutes != nil {
+			o.PairingCodeTTLMin = *pc.CodeTTLMinutes
+		}
+		if !setFlags["pairing-require-token"] && pc.RequirePairToken != nil {
+			o.PairingRequireToken = *pc.RequirePairToken
+		}
+		if !setFlags["pairing-public-address"] && pc.PublicAddress != "" {
+			o.PairingPublicAddr = pc.PublicAddress
+		}
+	}
+	// 管理后端（backend 块）
+	if cfg.Backend != nil {
+		bc := cfg.Backend
+		if !setFlags["backend-discovery"] && bc.Discovery != nil {
+			o.BackendDiscovery = *bc.Discovery
+		}
+		if !setFlags["backend-discovery-port"] && bc.DiscoveryPort != nil {
+			o.BackendDiscoveryPort = *bc.DiscoveryPort
+		}
+		if !setFlags["backend-timeout"] && bc.DaemonTimeoutSeconds != nil {
+			o.BackendDaemonTimeoutS = *bc.DaemonTimeoutSeconds
 		}
 	}
 }

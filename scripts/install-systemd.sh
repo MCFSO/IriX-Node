@@ -150,7 +150,7 @@ chmod 600 "$CONFIG_FILE"   # 仅 root 可读（配置含监听地址等部署细
 log "注册 systemd 服务: irix-node.service"
 cat > "$SERVICE_FILE" <<EOF
 [Unit]
-Description=IriX Node Daemon
+Description=IriX Node
 Documentation=https://github.com/MCFSO/IriX-Node
 After=network-online.target
 Wants=network-online.target

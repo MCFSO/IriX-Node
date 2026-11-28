@@ -48,3 +48,7 @@ irix-node-*
 /node-*
 
 .workbuddy/
+
+# 本地工具状态（Apifox CLI 缓存 / 接口同步临时文件，非项目源码）
+.apifox/
+.tmp-apifox/

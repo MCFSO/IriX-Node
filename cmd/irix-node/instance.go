@@ -56,6 +56,11 @@ func queryParam(r *http.Request, key string) string {
 // 每个端点同时通过 perm() 织入权限目录（组名 + 端点 + 中文描述），
 // 供账户管理的「每一步开关」使用（docs/accounts-design.md）。
 func (d *Daemon) RegisterRoutes(mux *http.ServeMux) {
+	// 运行模式探测（公开）：前端/运维据此区分「节点」与「后端」。
+	mux.HandleFunc("GET /api/mode", d.handleModeInfo)
+	// 切换运行模式（管理员，写入 {data}/mode.json，重启后生效）
+	perm("概览", "POST /api/mode/switch", "切换运行模式（需重启）")
+	mux.HandleFunc("POST /api/mode/switch", d.auth(d.handleModeSwitch))
 	// 概览
 	perm("概览", "GET /api/overview", "查看节点概览")
 	mux.HandleFunc("GET /api/overview", d.auth(d.handleOverview))
@@ -226,6 +231,10 @@ func (d *Daemon) RegisterRoutes(mux *http.ServeMux) {
 	// DDoS/CC 防御状态与人工封禁（防御恒开，见 defense.go）
 	d.registerDefenseRoutes(mux)
 
+	// 配对与自动发现（docs/mode-split.md）：管理员接口 + 两个公开握手端点。
+	// 未启用配对时路由照常注册，处理器返回 503「未启用」。
+	d.registerPairingRoutes(mux)
+
 	// 第三方 Daemon 协议兼容层（config.json 的 compat 块，见 compat.go）
 	// 不在本路由表上挂载：面板只支持「地址 + 端口」，两层各自在独立端口监听
 	// （main 里调用 d.startCompatServers()）。
@@ -243,7 +252,10 @@ func (d *Daemon) auth(next http.HandlerFunc) http.HandlerFunc {
 		// 管理员账户默认仅允许从内网（环回 / RFC 1918 / IPv6 内网段）来源访问：
 		// 即使凭据泄露，公网来源也无法使用管理员会话接管节点（admin_access.go）。
 		// -admin-intranet-only=false（或配置 adminIntranetOnly=false）可显式关闭。
-		if d.AdminIntranetOnly && id.isAdmin && !adminIntranetAllowed(clientIP(r)) {
+		// 例外：携带**有效配对令牌**的请求视为已授权的管理后端（配对码 + 管理员
+		// 账户双重凭据，见 docs/mode-split.md），跨网段/公网部署的后端据此工作。
+		if d.AdminIntranetOnly && id.isAdmin && !adminIntranetAllowed(clientIP(r)) &&
+			d.pairedBackendRequest(r) == nil {
 			writeError(w, http.StatusForbidden, "管理员账户仅允许从内网地址（RFC 1918）访问，当前来源不在允许范围内")
 			return
 		}
